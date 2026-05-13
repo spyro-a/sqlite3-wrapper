@@ -12,10 +12,6 @@ int main() {
     .select_all();
 
     for (auto& row : rows) {
-        for (auto& col : row) {
-            std::cout << col << " ";
-        }
-
-        std::cout << "\n";
+        std::cout << row["ArtistId"].as_string() << ":\t" << row["Name"].as_string() << '\n';
     }
 }

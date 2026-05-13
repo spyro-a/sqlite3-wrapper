@@ -1,11 +1,70 @@
 #pragma once
 
+#include <optional>
 #include <sqlite/sqlite3.h>
 
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
+
+class value_t {
+private:
+    std::string value;
+
+public:
+    value_t() = default;
+
+    value_t(std::string value) : value(std::move(value)) {}
+
+    const std::string& as_string() const {
+        return value;
+    }
+
+    int as_int() const {
+        return std::stoi(value);
+    }
+
+    int64_t as_int64() const {
+        return std::stoll(value);
+    }
+
+    double as_double() const {
+        return std::stod(value);
+    }
+
+    bool empty() const {
+        return value.empty();
+    }
+
+    operator const std::string&() const {
+        return value;
+    }
+};
+
+class row_t {
+private:
+    std::unordered_map<std::string, value_t> columns;
+
+public:
+    void insert(std::string key, std::string value) {
+        columns.emplace(std::move(key), value_t(std::move(value)));
+    }
+
+    const value_t& operator[](std::string_view key) const {
+        auto it = columns.find(std::string(key));
+
+        if (it == columns.end())
+            throw std::runtime_error("column not found");
+
+        return it->second;
+    }
+
+    bool contains(std::string_view key) const {
+        return columns.contains(std::string(key));
+    }
+};
 
 class statement_t {
 private:
@@ -33,6 +92,25 @@ public:
 
     statement_t(const statement_t&) = delete;
     statement_t& operator=(const statement_t&) = delete;
+    statement_t(statement_t&& other) noexcept : db(other.db), stmt(other.stmt) {
+        other.db = nullptr;
+        other.stmt = nullptr;
+    }
+
+    statement_t& operator=(statement_t&& other) noexcept {
+        if (this != &other) {
+            if (stmt)
+                sqlite3_finalize(stmt);
+
+            db = other.db;
+            stmt = other.stmt;
+
+            other.db = nullptr;
+            other.stmt = nullptr;
+        }
+
+        return *this;
+    }
 
     ~statement_t() {
         if (stmt) sqlite3_finalize(stmt);
@@ -41,88 +119,104 @@ public:
     statement_t& bind(std::string_view name, int value) {
         int index = sqlite3_bind_parameter_index(stmt, name.data());
         if (!index) throw std::runtime_error("invalid parameter name");
-        sqlite3_bind_int(stmt, index, value);
+        int ret = sqlite3_bind_int(stmt, index, value);
+        if (ret != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
         return *this;
     }
 
     statement_t& bind(std::string_view name, double value) {
         int index = sqlite3_bind_parameter_index(stmt, name.data());
         if (!index) throw std::runtime_error("invalid parameter name");
-        sqlite3_bind_double(stmt, index, value);
+        int ret = sqlite3_bind_double(stmt, index, value);
+        if (ret != SQLITE_OK)throw std::runtime_error(sqlite3_errmsg(db));
+        return *this;
+    }
+
+    statement_t& bind(std::string_view name, int64_t value) {
+        int index = sqlite3_bind_parameter_index(stmt, name.data());
+        if (!index) throw std::runtime_error("invalid parameter name");
+        int ret = sqlite3_bind_int64(stmt, index, value);
+        if (ret != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
         return *this;
     }
 
     statement_t& bind(std::string_view name, std::string_view value) {
         int index = sqlite3_bind_parameter_index(stmt, name.data());
         if (!index) throw std::runtime_error("invalid parameter name");
+        int ret = sqlite3_bind_text(stmt, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+        if (ret != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
+        return *this;
+    }
 
-        sqlite3_bind_text(
-            stmt,
-            index,
-            value.data(),
-            static_cast<int>(value.size()),
-            SQLITE_TRANSIENT
-        );
-
+    statement_t& bind(std::string_view name, std::nullptr_t) {
+        int index = sqlite3_bind_parameter_index(stmt, name.data());
+        if (!index) throw std::runtime_error("invalid parameter name");
+        int ret = sqlite3_bind_null(stmt, index);
+        if (ret != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
         return *this;
     }
 
     void execute() {
         int ret = sqlite3_step(stmt);
-        if (ret != SQLITE_DONE && ret != SQLITE_ROW)
-            throw std::runtime_error(sqlite3_errmsg(db));
+        if (ret != SQLITE_DONE && ret != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(db));
         reset();
     }
 
-    std::vector<std::vector<std::string>> select_all() {
-        std::vector<std::vector<std::string>> rows;
+    std::vector<row_t> select_all() {
+        std::vector<row_t> rows;
 
         while (true) {
             int ret = sqlite3_step(stmt);
 
             if (ret == SQLITE_DONE)
                 break;
-            
+
             if (ret != SQLITE_ROW)
                 throw std::runtime_error(sqlite3_errmsg(db));
 
             int cols = sqlite3_column_count(stmt);
-            std::vector<std::string> row;
-            row.reserve(cols);
+
+            row_t row;
 
             for (int i = 0; i < cols; i++) {
+                const char* name = sqlite3_column_name(stmt, i);
                 const unsigned char* text = sqlite3_column_text(stmt, i);
-                row.emplace_back(text ? reinterpret_cast<const char*>(text) : "");
+
+                row.insert(name ? name : "", text ? reinterpret_cast<const char*>(text): "");
             }
 
             rows.emplace_back(std::move(row));
         }
 
         reset();
+
         return rows;
     }
 
-    std::vector<std::string> select_one() {
+    std::optional<row_t> select_one() {
         int ret = sqlite3_step(stmt);
 
         if (ret == SQLITE_DONE) {
             reset();
-            return {};
+            return std::nullopt;
         }
 
         if (ret != SQLITE_ROW)
             throw std::runtime_error(sqlite3_errmsg(db));
 
         int cols = sqlite3_column_count(stmt);
-        std::vector<std::string> row;
-        row.reserve(cols);
+
+        row_t row;
 
         for (int i = 0; i < cols; i++) {
+            const char* name = sqlite3_column_name(stmt, i);
             const unsigned char* text = sqlite3_column_text(stmt, i);
-            row.emplace_back(text ? reinterpret_cast<const char*>(text) : "");
+
+            row.insert(name ? name : "", text ? reinterpret_cast<const char*>(text) : "");
         }
 
         reset();
+
         return row;
     }
 };
@@ -147,12 +241,30 @@ public:
         }
     }
 
-    ~database_t() {
-        if (db) sqlite3_close(db);
+    database_t(database_t&& other) noexcept : db(other.db), path(std::move(other.path)) {
+        other.db = nullptr;
+    }
+
+    database_t& operator=(database_t&& other) noexcept {
+        if (this != &other) {
+            if (db)
+                sqlite3_close(db);
+
+            db = other.db;
+            path = std::move(other.path);
+
+            other.db = nullptr;
+        }
+
+        return *this;
     }
 
     database_t(const database_t&) = delete;
     database_t& operator=(const database_t&) = delete;
+
+    ~database_t() {
+        if (db) sqlite3_close(db);
+    }
 
     sqlite3* get_handle() noexcept {
         return db;
